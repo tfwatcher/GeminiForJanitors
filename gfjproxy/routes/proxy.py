@@ -189,7 +189,7 @@ def handle(route_name: str | None = None):
     if context_diagnostics:
         try:
             raw_context_sizes = _context_sizes(request_json.get("messages"))
-        except Exception:  # ruff: ignore[BLE001]
+        except Exception:  # noqa: BLE001, S110
             # Diagnostic failure must never interfere with a generation.
             pass
 
