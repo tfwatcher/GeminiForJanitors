@@ -1,3 +1,5 @@
+import json
+import os
 import threading
 from traceback import print_exception
 
@@ -58,6 +60,83 @@ return 0
 """
 
 
+# Context diagnostics are enabled by default for troubleshooting. Set
+# GFJPROXY_CONTEXT_DIAGNOSTICS=0 to disable them without changing code.
+# Log only counts and UTF-8 byte lengths, never message text, headers or keys.
+_CONTEXT_ROLES = ("system", "user", "assistant", "developer", "tool", "function", "other")
+_CONTEXT_ROLE_CODES = {
+    "system": "s", "user": "u", "assistant": "a", "developer": "d",
+    "tool": "t", "function": "f", "other": "?",
+}
+
+
+def _context_sizes(messages: object) -> list[tuple[str, int, bool]] | None:
+    """Measure message text without changing or retaining the content.
+
+    Return (role, UTF-8 text bytes, non-text flag) for each message.
+    Stringified message objects are supported by JaiRequest.parse as well.
+    Non-text content is marked separately rather than pretending its size
+    is comparable with ordinary text or with the serialized API payload.
+    """
+    if not isinstance(messages, list):
+        return None
+    sizes = []
+    for message in messages:
+        if isinstance(message, str):
+            try:
+                message = json.loads(message)
+            except ValueError:
+                sizes.append(("other", 0, True))
+                continue
+        if isinstance(message, dict):
+            role = message.get("role")
+            content = message.get("content")
+        else:
+            role = getattr(message, "role", None)
+            content = getattr(message, "content", None)
+        if not isinstance(role, str) or role not in _CONTEXT_ROLES:
+            role = "other"
+        non_text = not isinstance(content, str)
+        size = len(content.encode("utf-8", errors="replace")) if isinstance(content, str) else 0
+        sizes.append((role, size, non_text))
+    return sizes
+
+
+def _log_context_sizes(
+    user: UserSettings,
+    stage: str,
+    sizes: list[tuple[str, int, bool]] | None,
+    *,
+    details: bool = True,
+) -> None:
+    if sizes is None:
+        xlog(user, f"[Context diag] {stage}: messages unavailable")
+        return
+    counts = dict.fromkeys(_CONTEXT_ROLES, 0)
+    totals = dict.fromkeys(_CONTEXT_ROLES, 0)
+    for role, size, _ in sizes:
+        counts[role] += 1
+        totals[role] += size
+    xlog(
+        user,
+        f"[Context diag] {stage}: messages={len(sizes)} "
+        f"text_bytes={sum(totals.values())} non_text={sum(item[2] for item in sizes)}",
+    )
+    xlog(
+        user,
+        f"[Context diag] {stage} role totals (count/bytes): "
+        + " ".join(f"{role}={counts[role]}/{totals[role]}B" for role in _CONTEXT_ROLES if counts[role]),
+    )
+    if details:
+        # Chunk output to avoid very long log lines in long conversations.
+        for start in range(0, len(sizes), 25):
+            entries = []
+            for i, (role, size, non_text) in enumerate(sizes[start:start + 25], start=start + 1):
+                label = "nontext" if non_text else f"{size}B"
+                entries.append(f"{i}:{_CONTEXT_ROLE_CODES[role]}:{label}")
+            xlog(user, f"[Context diag] {stage} individual: " + " ".join(entries))
+
+
 def _renew_no_timeout_lock(
     redis_storage: RedisUserStorage,
     xuid: XUID,
@@ -100,6 +179,19 @@ def handle(route_name: str | None = None):
     if not request_json:  # This should never happen.
         abort(400, "Bad Request. Missing or invalid JSON.")
         return  # Some type checkers don't realize abort exits the function
+
+    # Snapshot lengths before control extraction, command parsing or any
+    # other message processing. Nothing in the raw prompt is retained here.
+    context_diagnostics = os.getenv("GFJPROXY_CONTEXT_DIAGNOSTICS", "1").strip().lower() not in {
+        "0", "false", "no", "off", "",
+    }
+    raw_context_sizes = None
+    if context_diagnostics:
+        try:
+            raw_context_sizes = _context_sizes(request_json.get("messages"))
+        except Exception:  # ruff: ignore[BLE001]
+            # Diagnostic failure must never interfere with a generation.
+            pass
 
     request_path = request.path
 
@@ -311,6 +403,20 @@ def handle(route_name: str | None = None):
         user,
         f"Processing {'stream ' if jai_req.stream else ''}{request_path} ({', '.join(log_details)})",
     )
+
+    if context_diagnostics and not proxy_test:
+        try:
+            parsed_context_sizes = _context_sizes(jai_req.messages)
+            _log_context_sizes(user, "RAW", raw_context_sizes)
+            _log_context_sizes(
+                user, "PARSED", parsed_context_sizes,
+                details=parsed_context_sizes != raw_context_sizes,
+            )
+            if parsed_context_sizes is not None and parsed_context_sizes == raw_context_sizes:
+                xlog(user, "[Context diag] PARSED individual sizes match RAW")
+        except Exception:  # ruff: ignore[BLE001]
+            # Never log exception text: a malformed request might contain secrets.
+            xlog(user, "[Context diag] unavailable; continuing normally")
 
     # In no-timeout mode, renew the Redis lease while waiting. The renewal
     # stops when processing ends, and a dead worker cannot extend it.
