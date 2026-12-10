@@ -267,11 +267,7 @@ def handle(route_name: str | None = None):
             )
         if stopped:
             xlog(xuid, "//stopwait cancellation requested")
-            return response.add_proxy_message(
-                "Cancellation requested for the active //notimeout request. "
-                "Its original request will return Gateway Timeout (504) if "
-                "JanitorAI is still connected."
-            ).build()
+            return response.build_error("Processing failed: Gateway Timeout", 504)
         return response.add_proxy_message(
             "No active //notimeout request was found; nothing to stop."
         ).build()
