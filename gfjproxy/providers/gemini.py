@@ -557,6 +557,17 @@ def _get_quota_violation_feedback(qid: str) -> str | None:
     return None
 
 
+def _gemini_system_mode(user: XUID, model: str) -> str:
+    """Use native instructions for Gemini only. Keep Gemma and other models unchanged."""
+    if not model.lower().startswith("gemini-"):
+        return "legacy"
+    mode = os.getenv("GFJPROXY_GEMINI_SYSTEM_MODE", "native").strip().lower()
+    if mode in ("native", "legacy"):
+        return mode
+    xlog(user, "Invalid GFJPROXY_GEMINI_SYSTEM_MODE; using legacy role mapping.")
+    return "legacy"
+
+
 def gemini_generate_content(
     user: XUID,
     api_key: str,
@@ -569,6 +580,7 @@ def gemini_generate_content(
     User paramater is only used for logging. Generation settings must all be passed inside the
     settings parameter."""
 
+    system_mode = _gemini_system_mode(user, model)
     generation_config: dict[str, Any] = {}
 
     gemini_request: dict[str, Any] = {
@@ -601,8 +613,22 @@ def gemini_generate_content(
                 "parts": [{"text": msg.content}],
             }
             for msg in messages
+            if system_mode == "legacy" or msg.role != "system"
         ],
     }
+
+    if system_mode == "native":
+        # Trust only the explicit role, not tags or names inside a message.
+        # Keep each parsed system block intact, in order, and send it exactly once.
+        if not gemini_request["contents"]:
+            return JaiResult(400, "Gemini requires a non-system conversation message.")
+        system_parts = [
+            {"text": msg.content}
+            for msg in messages
+            if msg.role == "system" and msg.content.strip()
+        ]
+        if system_parts:
+            gemini_request["systemInstruction"] = {"parts": system_parts}
 
     for key, value in (settings or {}).items():
         if key == "temperature":
@@ -654,12 +680,19 @@ def gemini_generate_content(
         # Never log prompts, personal data or API credentials.
         try:
             payload_bytes = len(json.dumps(gemini_request, ensure_ascii=False).encode("utf-8"))
+            instruction_bytes = sum(
+                len(part["text"].encode("utf-8"))
+                for part in gemini_request.get("systemInstruction", {}).get("parts", [])
+            )
         except (TypeError, ValueError):
             payload_bytes = -1
+            instruction_bytes = -1
         xlog(
             user,
             f"[Gemini diag {trace_id}] START model={model} "
             f"messages={len(messages)} payload_bytes={payload_bytes} "
+            f"system_mode={system_mode} system_instruction_bytes={instruction_bytes} "
+            f"contents_count={len(gemini_request['contents'])} "
             f"attempts={'unlimited' if no_timeout else max_attempts} "
             f"attempt_budget={'disabled' if no_timeout else str(PROCESS_TIMEOUT) + 's'} "
             f"key_count={len(keys)} "
