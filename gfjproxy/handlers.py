@@ -176,12 +176,14 @@ def handle_proxy_test(
 
     The sole purpose of this is to test out the user's API key and model."""
 
-    # Pass no settings. Defaults should allow for a successfuly proxy test.
+    # A direct proxy check can omit messages. Use JanitorAI's usual test
+    # prompt in that case, without changing the request or any real chat.
+    messages = jai_req.messages or [JaiMessage(role="user", content="Just say TEST")]
     result = _handle_request(
         user.xuid,
         jai_req.api_key,
         jai_req.models,
-        jai_req.messages,
+        messages,
     )
 
     user.valid = result.metadata.api_key_valid
