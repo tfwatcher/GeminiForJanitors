@@ -232,7 +232,7 @@ def _openai_text_messages(messages: object) -> list[dict]:
                 raise ValueError("GFJ supports text only. Remove images, audio and other non-text parts.")
             content = "\n".join(part["text"] for part in content)
         if not isinstance(content, str):
-            raise ValueError("Expected text in each message.")
+            raise TypeError("Expected text in each message.")
         role = "system" if msg["role"] == "developer" else msg["role"]
         normalized.append({**msg, "role": role, "content": content})
     if len(normalized) == 1 and normalized[0]["role"] == "assistant":
@@ -264,7 +264,7 @@ def handle(route_name: str | None = None):
             return {"error": {"message": "Select a model in your provider preset."}}, 400
         try:
             text_messages = _openai_text_messages(request_json.get("messages"))
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             return {"error": {"message": str(exc)}}, 400
         request_json = {**request_json, "messages": text_messages}
 
