@@ -212,6 +212,14 @@ def list_models():
     }
 
 
+def _is_direct_gemini(model: object) -> bool:
+    """Match a Gemini-only preset using GFJ's normal provider parsing."""
+    if not isinstance(model, str):
+        return False
+    models = JaiRequest.parse({"model": model}).models
+    return len(models) == 1 and models.get("google", "").startswith("gemini-")
+
+
 def _openai_text_messages(messages: object) -> list[dict]:
     """Translate OpenAI text parts to GFJ strings before parsing commands."""
     if not isinstance(messages, list) or not messages:
@@ -256,10 +264,13 @@ def handle(route_name: str | None = None):
     assert storage is not None  # Make type checkers happy
 
     request_json = request.get_json(silent=True)
-    if route_name is None and "v1" in request.path.split("/"):
+    # Use the same input format for direct Gemini chats on all URL aliases.
+    # Other providers keep their existing v1 / legacy handling.
+    model = request_json.get("model") if isinstance(request_json, dict) else None
+    direct_gemini = route_name is None and _is_direct_gemini(model)
+    if direct_gemini or (route_name is None and "v1" in request.path.split("/")):
         if not isinstance(request_json, dict):
             return {"error": {"message": "Expected a JSON object."}}, 400
-        model = request_json.get("model")
         if not isinstance(model, str) or not model.strip():
             return {"error": {"message": "Select a model in your provider preset."}}, 400
         try:
@@ -554,6 +565,10 @@ def handle(route_name: str | None = None):
         elif proxy_test:
             response = handle_proxy_test(user, jai_req, response)
         else:
+            # Same as //fixturns this, without writing a shared user setting.
+            # The handler checks the final turn after applying commands/prefills.
+            if direct_gemini:
+                jai_req.use_fixturns = True
             response = handle_chat_message(user, jai_req, response)
     except Exception as e:  # ruff: ignore[BLE001]
         response.add_error("Internal Proxy Error", 500)
