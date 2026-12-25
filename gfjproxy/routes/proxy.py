@@ -166,6 +166,86 @@ def _renew_no_timeout_lock(
             return
 
 
+# Agnaistic probes <base>/models before sending chat requests. Keep discovery
+# local: it must not spend quota, rotate a key, or take an active chat's lock.
+# This is a menu, not an allowlist or a statement of current availability.
+_DEFAULT_CHAT_MODELS = (
+    "google/gemini-helium",
+    "google/gemini-4-hydrogen",
+    "google/gemini-3.8-flash",
+    "google/gemini-3.7-flash",
+    "google/gemini-3.6-flash",
+    "google/gemini-3.5-flash-lite",
+)
+
+
+def _bearer_keys() -> list[str]:
+    scheme, _, value = request.headers.get("authorization", "").partition(" ")
+    return comma_split(value) if scheme.lower() == "bearer" else []
+
+
+# Also accept probes from Agnaistic presets saved with the full JanitorAI
+# endpoint. New presets should use /quiet/v1 or /v1 as the provider base.
+@proxy.route("/chat/completions/models", methods=["GET"], strict_slashes=False)
+@proxy.route("/quiet/chat/completions/models", methods=["GET"], strict_slashes=False)
+@proxy.route("/models", methods=["GET"], strict_slashes=False)
+@proxy.route("/quiet/models", methods=["GET"], strict_slashes=False)
+@proxy.route("/v1/models", methods=["GET"], strict_slashes=False)
+@proxy.route("/quiet/v1/models", methods=["GET"], strict_slashes=False)
+def list_models():
+    if not _bearer_keys():
+        return {"error": {"message": "Unauthorized. API key required."}}, 401
+
+    # Optional comma-separated model IDs only. Never put API keys in this setting.
+    models = comma_split(os.getenv("GFJPROXY_DISCOVERY_MODELS", "")) or _DEFAULT_CHAT_MODELS
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": model,
+                "object": "model",
+                "created": 0,
+                "owned_by": model.partition("/")[0] if "/" in model else "google",
+            }
+            for model in dict.fromkeys(models)
+        ],
+    }
+
+
+def _openai_text_messages(messages: object) -> list[dict]:
+    """Translate OpenAI text parts to GFJ strings before parsing commands."""
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("Expected a non-empty messages array.")
+    normalized = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") not in (
+            "system", "developer", "user", "assistant"
+        ):
+            raise ValueError("Expected system, developer, user or assistant messages.")
+        content = msg.get("content")
+        if isinstance(content, list):
+            if not all(
+                isinstance(part, dict) and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+                for part in content
+            ):
+                raise ValueError("GFJ supports text only. Remove images, audio and other non-text parts.")
+            content = "\n".join(part["text"] for part in content)
+        if not isinstance(content, str):
+            raise ValueError("Expected text in each message.")
+        role = "system" if msg["role"] == "developer" else msg["role"]
+        normalized.append({**msg, "role": role, "content": content})
+    if len(normalized) == 1 and normalized[0]["role"] == "assistant":
+        raise ValueError("An assistant prefill needs a preceding message.")
+    return normalized
+
+
+# When given a full, unversioned completion URL, Agnaistic appends /v1
+# but sees "/completion" and skips the normal chat/completions suffix.
+@proxy.route("/chat/completions/v1", methods=["POST"], strict_slashes=False)
+@proxy.route("/quiet/chat/completions/v1", methods=["POST"], strict_slashes=False)
+@proxy.route("/v1/chat/completions", methods=["POST"], strict_slashes=False)
+@proxy.route("/quiet/v1/chat/completions", methods=["POST"], strict_slashes=False)
 @proxy.route("/", methods=["POST"])
 @proxy.route("/chat/completions", methods=["POST"])
 @proxy.route("/quiet/", methods=["POST"])
@@ -176,6 +256,18 @@ def handle(route_name: str | None = None):
     assert storage is not None  # Make type checkers happy
 
     request_json = request.get_json(silent=True)
+    if route_name is None and "v1" in request.path.split("/"):
+        if not isinstance(request_json, dict):
+            return {"error": {"message": "Expected a JSON object."}}, 400
+        model = request_json.get("model")
+        if not isinstance(model, str) or not model.strip():
+            return {"error": {"message": "Select a model in your provider preset."}}, 400
+        try:
+            text_messages = _openai_text_messages(request_json.get("messages"))
+        except ValueError as exc:
+            return {"error": {"message": str(exc)}}, 400
+        request_json = {**request_json, "messages": text_messages}
+
     if not request_json:  # This should never happen.
         abort(400, "Bad Request. Missing or invalid JSON.")
         return  # Some type checkers don't realize abort exits the function
@@ -245,14 +337,11 @@ def handle(route_name: str | None = None):
 
     response = ResponseHelper(use_stream=jai_req.stream, wrap_errors=proxy_test)
 
-    # JanitorAI provides the user's API key through HTTP Bearer authentication.
-    # Google AI cannot be used without an API key and neither can this proxy.
-
-    request_auth = request.headers.get("authorization", "").split(" ", maxsplit=1)
-    if len(request_auth) != 2 or request_auth[0].lower() != "bearer":
+    # Both JanitorAI and Agnaistic pass one key or a comma-separated key list.
+    api_keys = _bearer_keys()
+    if not api_keys:
         return response.build_error("Unauthorized. API key required.", 401)
 
-    api_keys = comma_split(request_auth[1])
     xuid = XUID(api_keys[0], xuid_secret)
 
     # //stopwait bypasses the existing user's request lock, so a second
