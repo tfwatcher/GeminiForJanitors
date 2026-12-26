@@ -565,10 +565,6 @@ def handle(route_name: str | None = None):
         elif proxy_test:
             response = handle_proxy_test(user, jai_req, response)
         else:
-            # Same as //fixturns this, without writing a shared user setting.
-            # The handler checks the final turn after applying commands/prefills.
-            if direct_gemini:
-                jai_req.use_fixturns = True
             response = handle_chat_message(user, jai_req, response)
     except Exception as e:  # ruff: ignore[BLE001]
         response.add_error("Internal Proxy Error", 500)
